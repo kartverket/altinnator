@@ -22,6 +22,7 @@ const (
 	resourcePath           = "/resourceregistry/api/v1/resource"
 	maskinportenSchemaType = "MaskinportenSchema"
 	maskinportenScopeType  = "MaskinportenScope"
+	statusWithdrawn        = "Withdrawn"
 )
 
 // Altinn's rule for an identifier. Altinn gets it in the path, so it also keeps "/" and ".." out of the URL
@@ -39,6 +40,7 @@ var (
 type ResourceRegistry interface {
 	GetMaskinportenSchema(ctx context.Context, id string) (*MaskinportenSchema, error)
 	CreateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error
+	WithdrawMaskinportenSchema(ctx context.Context, id string) error
 
 	SetMaskinportenSchemaPolicy(ctx context.Context, id string) error
 }
@@ -185,6 +187,52 @@ func (c *Client) SetMaskinportenSchemaPolicy(ctx context.Context, id string) err
 	return nil
 }
 
+// WithdrawMaskinportenSchema withdraws the MaskinportenSchema, so it is neither visible nor delegable. It writes
+// nothing when the resource is already withdrawn. Like GetMaskinportenSchema, it fails with ErrNotFound or ErrTaken
+// when the organisation has no MaskinportenSchema with this id. It fails with ErrRejected when Altinn will not take the
+// change.
+func (c *Client) WithdrawMaskinportenSchema(ctx context.Context, id string) error {
+	if c.tokenProvider == nil {
+		return errors.New("withdrawing a resource needs an AccessTokenProvider")
+	}
+	r, err := c.getOwnedMaskinportenSchema(ctx, id)
+	if err != nil {
+		return err
+	}
+	// Altinn makes a new version even when nothing changes
+	if r.Status == statusWithdrawn && !r.Delegable && !r.Visible {
+		return nil
+	}
+
+	body, err := withdrawn(r.raw)
+	if err != nil {
+		return fmt.Errorf("building withdrawn resource %s: %w", id, err)
+	}
+	resourceURL, err := url.JoinPath(c.baseURL, resourcePath, id)
+	if err != nil {
+		return fmt.Errorf("building the URL of resource %s: %w", id, err)
+	}
+	if _, err := c.write(ctx, http.MethodPut, resourceURL, "application/json", body, http.StatusOK); err != nil {
+		return fmt.Errorf("withdrawing resource %s in Altinn: %w", id, err)
+	}
+	return nil
+}
+
+func withdrawn(raw []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	fields["delegable"] = json.RawMessage("false")
+	fields["visible"] = json.RawMessage("false")
+	fields["status"] = json.RawMessage(`"` + statusWithdrawn + `"`)
+	// Altinn refuses a PUT without contactPoints, which a resource created without them doesn't have
+	if points, ok := fields["contactPoints"]; !ok || string(points) == "null" {
+		fields["contactPoints"] = json.RawMessage("[]")
+	}
+	return json.Marshal(fields)
+}
+
 // Altinn takes the policy as a file in the form field policyFile
 func policyForm(policy string) ([]byte, string, error) {
 	var body bytes.Buffer
@@ -294,8 +342,12 @@ func (c *Client) getResource(ctx context.Context, id string) (*resource, error) 
 		return nil, fmt.Errorf("getting resource %s from Altinn: %s", id, responded(response.StatusCode, answer))
 	}
 
-	var r resource
-	if err := json.NewDecoder(response.Body).Decode(&r); err != nil {
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading resource %s from Altinn: %w", id, err)
+	}
+	r := resource{raw: body}
+	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fmt.Errorf("parsing resource %s from Altinn: %w", id, err)
 	}
 	return &r, nil
@@ -320,8 +372,11 @@ type resource struct {
 	Description           MultilingualText    `json:"description"`
 	RightDescription      MultilingualText    `json:"rightDescription"`
 	Status                string              `json:"status"`
+	Delegable             bool                `json:"delegable"`
+	Visible               bool                `json:"visible"`
 	ResourceReferences    []resourceReference `json:"resourceReferences"`
 	HasCompetentAuthority competentAuthority  `json:"hasCompetentAuthority"`
+	raw                   []byte
 }
 
 type resourceReference struct {
