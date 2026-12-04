@@ -137,3 +137,41 @@ var _ = Describe("Setting a policy", func() {
 			To(Equal(http.StatusUnauthorized))
 	})
 })
+
+func readPolicy(id string) response { return get(resourcePath + "/" + id + "/policy") }
+
+var _ = Describe("Reading a policy", func() {
+	BeforeEach(func() {
+		Expect(mock.SetResource(resource("kv-test"))).To(Succeed())
+	})
+
+	It("returns the policy last set, as it was sent, to anyone", func() {
+		Expect(upload("kv-test", policy(rule("kv-test"))).status).To(Equal(http.StatusCreated))
+		newest := policy(rule("kv-test"), rule("kv-test"))
+		Expect(upload("kv-test", newest).status).To(Equal(http.StatusCreated))
+
+		answer := readPolicy("kv-test")
+
+		Expect(answer.status).To(Equal(http.StatusOK))
+		Expect(answer.mediaType()).To(Equal("text/xml"))
+		Expect(answer.body).To(Equal(*newest))
+	})
+
+	It("keeps the policy it had when it refuses a new one", func() {
+		accepted := policy(rule("kv-test"))
+		Expect(upload("kv-test", accepted).status).To(Equal(http.StatusCreated))
+		Expect(upload("kv-test", policy(rule("kv-other"))).status).To(Equal(http.StatusBadRequest))
+
+		Expect(readPolicy("kv-test").body).To(Equal(*accepted))
+	})
+
+	It("finds no policy for a resource without one, or for an unknown resource", func() {
+		without := readPolicy("kv-test")
+		unknown := readPolicy("kv-nothing")
+
+		Expect(without.status).To(Equal(http.StatusNotFound))
+		Expect(without.body).To(Equal(`"Unable to find requested policy"`))
+		Expect(unknown.status).To(Equal(http.StatusNotFound))
+		Expect(unknown.body).To(Equal(`"Unable to find resource"`))
+	})
+})

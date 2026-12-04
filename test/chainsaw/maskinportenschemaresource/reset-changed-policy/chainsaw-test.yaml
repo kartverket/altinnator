@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: reset-changed-policy
+spec:
+  description: A policy changed in Altinn is set back to the fixed policy when Altinnator reads Altinn again.
+  steps:
+  - try:
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+  - try:
+    # Like a change in Altinn Studio: the mock's own route, since Altinn's needs a token
+    - script:
+        content: |
+          echo '<xacml:Policy PolicyId="changed-in-altinn-studio"/>' \
+            | kubectl replace --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/mock/resource/$NAMESPACE/policy" -f -
+    - patch:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            annotations:
+              altinnator.kartverket.no/resync: 'true'
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            (annotations."altinnator.kartverket.no/resync" == null): true
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+              reason: Synced
+    - script:
+        content: |
+          kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE/policy" \
+            | grep -F "PolicyId=\"urn:maskinportenschema:$NAMESPACE:1\""

@@ -1,0 +1,59 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: withdrawn
+spec:
+  description: A resource withdrawn in Altinn is shown as withdrawn, and nothing is written to it.
+  steps:
+  - try:
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+  - try:
+    # Like a withdrawal in Altinn Studio: the mock's own route, since Altinn's needs a token
+    - script:
+        content: |
+          mock=/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy
+          kubectl get --raw "$mock/resourceregistry/api/v1/resource/$NAMESPACE" \
+            | jq '.status = "Withdrawn" | .delegable = false | .visible = false | .title.nb = "Trukket"' \
+            | kubectl replace --raw "$mock/mock/resource/$NAMESPACE" -f -
+          kubectl get --raw "$mock/resourceregistry/api/v1/resource/$NAMESPACE"
+        outputs:
+        - name: withdrawn
+          value: (json_parse($stdout))
+    - patch:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            annotations:
+              altinnator.kartverket.no/resync: 'true'
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            (annotations."altinnator.kartverket.no/resync" == null): true
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'False'
+              reason: Withdrawn
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          ($error == null): true
+          (json_parse($stdout)):
+            versionId: ($withdrawn.versionId)
+            title:
+              nb: Trukket

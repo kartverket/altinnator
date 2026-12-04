@@ -4,9 +4,13 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/kartverket/altinnator/pkg/altinn"
+	"github.com/kartverket/altinnator/pkg/altinn/auth"
 	"github.com/kartverket/altinnator/pkg/envvar"
 	"go.uber.org/zap/zapcore"
 
@@ -33,6 +37,12 @@ import (
 var (
 	scheme   = runtime.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
+)
+
+const (
+	kartverketOrgNumber = "971040238"
+	kartverketOrgCode   = "kv"
+	altinnTimeout       = 30 * time.Second
 )
 
 func init() {
@@ -159,8 +169,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	platformBaseURL := envvar.Get().AltinnPlatformBaseURL
+	altinnHTTPClient := &http.Client{Timeout: altinnTimeout}
+	tokens := auth.NewProvider(
+		auth.Config{TexasTokenURL: auth.TexasTokenURL, PlatformBaseURL: platformBaseURL},
+		altinnHTTPClient,
+	)
 	if err = (&controller.MaskinportenSchemaResourceReconciler{
-		Client: mgr.GetClient(),
+		Client:   mgr.GetClient(),
+		Registry: altinn.NewClient(platformBaseURL, altinnHTTPClient, kartverketOrgNumber, kartverketOrgCode, tokens),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "MaskinportenSchemaResource")
 		os.Exit(1)

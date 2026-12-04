@@ -135,8 +135,23 @@ func (rr *resourceRegistry) handlePolicy(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, problem)
 		return
 	}
+	rr.registry.setPolicy(id, policy)
 	w.Header().Set("Location", id+"/policy")
 	w.WriteHeader(http.StatusCreated)
+}
+
+// Like Altinn, anyone may read a policy
+func (rr *resourceRegistry) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
+	policy, exists := rr.registry.policy(r.PathValue("id"))
+	switch {
+	case !exists:
+		writeJSON(w, http.StatusNotFound, "Unable to find resource")
+	case policy == nil:
+		writeJSON(w, http.StatusNotFound, "Unable to find requested policy")
+	default:
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write(policy)
+	}
 }
 
 func policyFile(r *http.Request) ([]byte, error) {

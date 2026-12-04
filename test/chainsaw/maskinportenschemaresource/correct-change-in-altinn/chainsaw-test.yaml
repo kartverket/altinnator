@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: correct-change-in-altinn
+spec:
+  description: >-
+    A change made in Altinn to a field the spec has is undone when Altinnator reads Altinn again, and a field the spec
+    doesn't have is left as Altinn has it.
+  steps:
+  - try:
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+  - try:
+    # Like a change in Altinn Studio: the mock's own route, since Altinn's needs a token
+    - script:
+        content: |
+          mock=/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy
+          kubectl get --raw "$mock/resourceregistry/api/v1/resource/$NAMESPACE" \
+            | jq '.title.nb = "Endret i Altinn" | .isPartOf = "kartverket"' \
+            | kubectl replace --raw "$mock/mock/resource/$NAMESPACE" -f -
+    - patch:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            annotations:
+              altinnator.kartverket.no/resync: 'true'
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+            (annotations."altinnator.kartverket.no/resync" == null): true
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+              reason: Synced
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          ($error == null): true
+          (json_parse($stdout)):
+            title: {en: Cadastre API, nb: Matrikkel-API, nn: Matrikkel-API}
+            isPartOf: kartverket

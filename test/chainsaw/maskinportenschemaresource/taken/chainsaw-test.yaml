@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: taken
+spec:
+  description: A resource id another organisation has in Altinn is shown as taken, and its resource is left alone.
+  steps:
+  - try:
+    # The mock's own route, since Altinn's would need another organisation's token
+    - script:
+        content: |
+          cat <<EOF | kubectl replace --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/mock/resource/$NAMESPACE" -f -
+          {
+            "identifier": "$NAMESPACE",
+            "resourceType": "MaskinportenSchema",
+            "hasCompetentAuthority": {"organization": "981544315", "orgcode": "slf"},
+            "title": {"en": "Forest measures", "nb": "Skogtiltak", "nn": "Skogtiltak"}
+          }
+          EOF
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'False'
+              reason: Taken
+              (contains(message, 'owned by 981544315')): true
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          ($error == null): true
+          (json_parse($stdout)):
+            hasCompetentAuthority:
+              organization: '981544315'
+            title: {en: Forest measures, nb: Skogtiltak, nn: Skogtiltak}

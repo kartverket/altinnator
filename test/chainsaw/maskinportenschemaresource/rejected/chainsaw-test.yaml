@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rejected
+spec:
+  description: A resource Altinn won't take shows why in its Ready condition, and isn't made in Altinn.
+  steps:
+  - try:
+    - apply:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          spec:
+            resourceId: ($namespace)
+            # Altinn takes only scopes with one of Kartverket's prefixes, and Kartverket's scopes start with kartverk:
+            scopes:
+            - matrikkel:brukernavn
+            title: {en: Cadastre API, nb: Matrikkel-API, nn: Matrikkel-API}
+            description: {en: The Cadastre, nb: Matrikkelen, nn: Matrikkelen}
+            delegationDescription: {en: Gives access, nb: Gir tilgang, nn: Gir tilgang}
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'False'
+              reason: Rejected
+              (contains(message, 'InvalidPrefix')): true
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          (contains($stderr, 'NotFound')): true

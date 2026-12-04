@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: update-spec
+spec:
+  description: A change to the spec is written to the resource in Altinn.
+  steps:
+  - try:
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+              observedGeneration: 1
+  - try:
+    - patch:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          spec:
+            title: {en: Cadastre usernames API, nb: Matrikkel-brukernavn-API, nn: Matrikkel-brukarnamn-API}
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+              reason: Synced
+              observedGeneration: 2
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          ($error == null): true
+          (json_parse($stdout)):
+            title: {en: Cadastre usernames API, nb: Matrikkel-brukernavn-API, nn: Matrikkel-brukarnamn-API}
+            description: {en: The Cadastre, nb: Matrikkelen, nn: Matrikkelen}

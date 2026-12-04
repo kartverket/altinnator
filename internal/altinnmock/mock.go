@@ -1,7 +1,10 @@
 package altinnmock
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -20,12 +23,16 @@ func New() *Mock {
 	m.mux.HandleFunc("GET "+resourcePath+"/{id}", resources.handleGet)
 	m.mux.HandleFunc("POST "+resourcePath, resources.handleCreate)
 	m.mux.HandleFunc("PUT "+resourcePath+"/{id}", resources.handleUpdate)
+	m.mux.HandleFunc("GET "+resourcePath+"/{id}/policy", resources.handleGetPolicy)
 	m.mux.HandleFunc("POST "+resourcePath+"/{id}/policy", resources.handlePolicy)
 	m.mux.HandleFunc("PUT "+resourcePath+"/{id}/policy", resources.handlePolicy)
 	m.mux.HandleFunc("GET /authentication/api/v1/exchange/maskinporten", handleExchange(tokens))
 	m.mux.HandleFunc("POST /token", handleMaskinportenToken)
 	m.mux.HandleFunc("GET /jwk", handleMaskinportenKeys)
 	m.mux.HandleFunc("GET /.well-known/oauth-authorization-server", handleMaskinportenMetadata)
+	// Not Altinn's: SetResource and SetPolicy for tests that reach the mock in a cluster, which can't call them
+	m.mux.HandleFunc("PUT /mock/resource/{id}", m.handleSetResource)
+	m.mux.HandleFunc("PUT /mock/resource/{id}/policy", m.handleSetPolicy)
 	return m
 }
 
@@ -51,4 +58,42 @@ func (m *Mock) SetResource(resource map[string]any) error {
 	}
 	m.registry.put(keepAsAltinn(copied))
 	return nil
+}
+
+// SetPolicy gives the resource this policy, like a change made in Altinn Studio, without Altinn's checks
+func (m *Mock) SetPolicy(id string, policy []byte) error {
+	if !m.registry.setPolicy(id, policy) {
+		return fmt.Errorf("there is no resource %s", id)
+	}
+	return nil
+}
+
+func (m *Mock) handleSetResource(w http.ResponseWriter, r *http.Request) {
+	var resource map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&resource); err != nil {
+		http.Error(w, "the resource is not JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if id := r.PathValue("id"); resource["identifier"] != id {
+		http.Error(w, "the resource's identifier must be "+id, http.StatusBadRequest)
+		return
+	}
+	if err := m.SetResource(resource); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Mock) handleSetPolicy(w http.ResponseWriter, r *http.Request) {
+	policy, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := m.SetPolicy(r.PathValue("id"), policy); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

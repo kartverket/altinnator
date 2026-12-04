@@ -11,4 +11,13 @@ rules:
   verbs:
   - get
   - list
+  - patch
   - watch
+- apiGroups:
+  - altinnator.kartverket.no
+  resources:
+  - maskinportenschemaresources/status
+  verbs:
+  - get
+  - patch
+  - update

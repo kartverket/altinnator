@@ -1,0 +1,52 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: create
+spec:
+  description: A new MaskinportenSchemaResource becomes a resource in Altinn, with the fixed policy.
+  steps:
+  - try:
+    - apply:
+        file: ../brukernavn.yaml
+    - assert:
+        resource:
+          apiVersion: altinnator.kartverket.no/v1alpha1
+          kind: MaskinportenSchemaResource
+          metadata:
+            name: brukernavn
+          status:
+            (conditions[?type == 'Ready']):
+            - status: 'True'
+              reason: Synced
+              observedGeneration: 1
+            (synchronizationTime != null): true
+    - script:
+        content: kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE"
+        check:
+          ($error == null): true
+          (json_parse($stdout)):
+            identifier: ($namespace)
+            resourceType: MaskinportenSchema
+            hasCompetentAuthority:
+              organization: '971040238'
+              orgcode: kv
+            resourceReferences:
+            - referenceType: MaskinportenScope
+              reference: kartverk:matrikkel:brukernavn
+            title: {en: Cadastre API, nb: Matrikkel-API, nn: Matrikkel-API}
+            description: {en: The Cadastre, nb: Matrikkelen, nn: Matrikkelen}
+            rightDescription: {en: Gives access, nb: Gir tilgang, nn: Gir tilgang}
+            homepage: https://kartverket.no/matrikkel
+            contactPoints:
+            - category: Kundesenter
+              email: post@kartverket.no
+            keywords:
+            - word: matrikkel
+              language: nb
+            delegable: true
+            visible: true
+    - script:
+        content: |
+          kubectl get --raw "/api/v1/namespaces/altinnator-system/services/altinn-mock:http/proxy/resourceregistry/api/v1/resource/$NAMESPACE/policy" \
+            | grep -F "PolicyId=\"urn:maskinportenschema:$NAMESPACE:1\""

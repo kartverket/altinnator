@@ -2,6 +2,7 @@ package altinnmock
 
 import (
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 )
@@ -15,6 +16,8 @@ type version struct {
 type stored struct {
 	createdAt string
 	newest    version
+	// The file as it was sent, which is what Altinn returns
+	policy []byte
 }
 
 // Altinn's Resource Registry in memory. Altinn keeps every version of a resource, but Altinnator only reads the newest,
@@ -65,6 +68,28 @@ func (r *registry) put(resource map[string]any) {
 		return
 	}
 	r.resources[id] = &stored{createdAt: now, newest: version{r.lastVersionID, resource, now}}
+}
+
+// The policy is nil when the resource has none, and exists is false when there is no resource
+func (r *registry) policy(id string) (policy []byte, exists bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	resource, ok := r.resources[id]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(resource.policy), true
+}
+
+func (r *registry) setPolicy(id string, policy []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	resource, ok := r.resources[id]
+	if !ok {
+		return false
+	}
+	resource.policy = slices.Clone(policy)
+	return true
 }
 
 func withMetadata(resource *stored) map[string]any {

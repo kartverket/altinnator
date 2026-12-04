@@ -122,8 +122,10 @@ mise run test
   Docker Desktop on its own. With Colima, set
   `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`.
 
-- End-to-end tests use [Chainsaw](https://kyverno.github.io/chainsaw/). They need the controller running
-  (`mise run dev:run`, IDE, or `mise run deploy`):
+- End-to-end tests use [Chainsaw](https://kyverno.github.io/chainsaw/). They need Altinnator running against the
+  Altinn mock in kind: `mise run deploy`, or `mise run dev:run` or the IDE together with `mise run compose:up`. They
+  read the mock, and change it like a change made in Altinn, through the API server, and need
+  [jq](https://jqlang.org/) on your `PATH`:
 
 ```bash
 mise run chainsaw:test-all

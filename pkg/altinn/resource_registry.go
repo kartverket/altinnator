@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -22,6 +23,7 @@ const (
 	resourcePath           = "/resourceregistry/api/v1/resource"
 	maskinportenSchemaType = "MaskinportenSchema"
 	maskinportenScopeType  = "MaskinportenScope"
+	statusWithdrawn        = "Withdrawn"
 )
 
 // Altinn's rule for an identifier. Altinn gets it in the path, so it also keeps "/" and ".." out of the URL
@@ -39,7 +41,10 @@ var (
 type ResourceRegistry interface {
 	GetMaskinportenSchema(ctx context.Context, id string) (*MaskinportenSchema, error)
 	CreateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error
+	UpdateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error
+	WithdrawMaskinportenSchema(ctx context.Context, id string) error
 
+	HasMaskinportenSchemaPolicy(ctx context.Context, id string) (bool, error)
 	SetMaskinportenSchemaPolicy(ctx context.Context, id string) error
 }
 
@@ -55,6 +60,9 @@ type MaskinportenSchema struct {
 	Title                 MultilingualText
 	Description           MultilingualText
 	DelegationDescription MultilingualText
+	Homepage              string
+	ContactPoints         []ContactPoint
+	Keywords              []Keyword
 	Status                string
 }
 
@@ -159,6 +167,46 @@ func (c *Client) CreateMaskinportenSchema(ctx context.Context, id string, conten
 	return nil
 }
 
+// HasMaskinportenSchemaPolicy reports whether the resource has the policy SetMaskinportenSchemaPolicy gives it, and
+// false when Altinn has no policy for the id.
+func (c *Client) HasMaskinportenSchemaPolicy(ctx context.Context, id string) (bool, error) {
+	if err := checkID(id); err != nil {
+		return false, err
+	}
+
+	policyURL, err := url.JoinPath(c.baseURL, resourcePath, id, "policy")
+	if err != nil {
+		return false, fmt.Errorf("building the policy URL of resource %s: %w", id, err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, policyURL, nil)
+	if err != nil {
+		return false, fmt.Errorf("building the request for the policy of resource %s: %w", id, err)
+	}
+
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return false, fmt.Errorf("getting the policy of resource %s from Altinn: %w", id, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return false, nil
+	default:
+		answer, _ := io.ReadAll(io.LimitReader(response.Body, maxAnswer))
+		return false, fmt.Errorf("getting the policy of resource %s from Altinn: %s",
+			id, responded(response.StatusCode, answer))
+	}
+
+	policy, err := io.ReadAll(response.Body)
+	if err != nil {
+		return false, fmt.Errorf("reading the policy of resource %s from Altinn: %w", id, err)
+	}
+	// Altinn returns the file as it was sent, so a policy from SetMaskinportenSchemaPolicy matches exactly
+	return string(policy) == maskinportenSchemaPolicy(id), nil
+}
+
 // SetMaskinportenSchemaPolicy gives the MaskinportenSchema the policy every MaskinportenSchema gets, in place of any
 // policy it has. Like GetMaskinportenSchema, it fails with ErrNotFound or ErrTaken, and changes nothing, when the
 // organisation has no MaskinportenSchema with this id.
@@ -183,6 +231,130 @@ func (c *Client) SetMaskinportenSchemaPolicy(ctx context.Context, id string) err
 		return fmt.Errorf("setting the policy of resource %s in Altinn: %w", id, err)
 	}
 	return nil
+}
+
+// UpdateMaskinportenSchema gives the MaskinportenSchema this content and keeps the rest of it as it is in Altinn. It
+// always writes, and Altinn makes a new version even when nothing changes. Like GetMaskinportenSchema, it fails with
+// ErrNotFound or ErrTaken, and changes nothing, when the organisation has no MaskinportenSchema with this id. It fails
+// with ErrRejected when Altinn will not take the change.
+func (c *Client) UpdateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error {
+	if c.tokenProvider == nil {
+		return errors.New("updating a resource needs an AccessTokenProvider")
+	}
+	r, err := c.getOwnedMaskinportenSchema(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	body, err := withContent(r.raw, content)
+	if err != nil {
+		return fmt.Errorf("building updated resource %s: %w", id, err)
+	}
+	resourceURL, err := url.JoinPath(c.baseURL, resourcePath, id)
+	if err != nil {
+		return fmt.Errorf("building the URL of resource %s: %w", id, err)
+	}
+	if _, err := c.write(ctx, http.MethodPut, resourceURL, "application/json", body, http.StatusOK); err != nil {
+		return fmt.Errorf("updating resource %s in Altinn: %w", id, err)
+	}
+	return nil
+}
+
+// Altinn replaces the whole resource
+func withContent(raw []byte, content MaskinportenSchemaContent) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+
+	changed, err := json.Marshal(contentFrom(content))
+	if err != nil {
+		return nil, err
+	}
+	var replaced map[string]json.RawMessage
+	if err := json.Unmarshal(changed, &replaced); err != nil {
+		return nil, err
+	}
+	for _, field := range contentFields {
+		delete(fields, field)
+	}
+	maps.Copy(fields, replaced)
+
+	references, err := withScopes(fields["resourceReferences"], content.Scopes)
+	if err != nil {
+		return nil, err
+	}
+	fields["resourceReferences"] = references
+	return json.Marshal(fields)
+}
+
+func withScopes(oldReferences json.RawMessage, scopes []string) (json.RawMessage, error) {
+	var old []json.RawMessage
+	if oldReferences != nil {
+		if err := json.Unmarshal(oldReferences, &old); err != nil {
+			return nil, err
+		}
+	}
+	references := []any{}
+	for _, reference := range scopeReferences(scopes) {
+		references = append(references, reference)
+	}
+	for _, reference := range old {
+		var r resourceReference
+		if err := json.Unmarshal(reference, &r); err != nil {
+			return nil, err
+		}
+		if r.ReferenceType != maskinportenScopeType {
+			references = append(references, reference)
+		}
+	}
+	return json.Marshal(references)
+}
+
+// WithdrawMaskinportenSchema withdraws the MaskinportenSchema, so it is neither visible nor delegable. It writes
+// nothing when the resource is already withdrawn. Like GetMaskinportenSchema, it fails with ErrNotFound or ErrTaken
+// when the organisation has no MaskinportenSchema with this id. It fails with ErrRejected when Altinn will not take the
+// change.
+func (c *Client) WithdrawMaskinportenSchema(ctx context.Context, id string) error {
+	if c.tokenProvider == nil {
+		return errors.New("withdrawing a resource needs an AccessTokenProvider")
+	}
+	r, err := c.getOwnedMaskinportenSchema(ctx, id)
+	if err != nil {
+		return err
+	}
+	// Altinn makes a new version even when nothing changes
+	if r.Status == statusWithdrawn && !r.Delegable && !r.Visible {
+		return nil
+	}
+
+	body, err := withdrawn(r.raw)
+	if err != nil {
+		return fmt.Errorf("building withdrawn resource %s: %w", id, err)
+	}
+	resourceURL, err := url.JoinPath(c.baseURL, resourcePath, id)
+	if err != nil {
+		return fmt.Errorf("building the URL of resource %s: %w", id, err)
+	}
+	if _, err := c.write(ctx, http.MethodPut, resourceURL, "application/json", body, http.StatusOK); err != nil {
+		return fmt.Errorf("withdrawing resource %s in Altinn: %w", id, err)
+	}
+	return nil
+}
+
+func withdrawn(raw []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	fields["delegable"] = json.RawMessage("false")
+	fields["visible"] = json.RawMessage("false")
+	fields["status"] = json.RawMessage(`"` + statusWithdrawn + `"`)
+	// Altinn refuses a PUT without contactPoints, which a resource created without them doesn't have
+	if points, ok := fields["contactPoints"]; !ok || string(points) == "null" {
+		fields["contactPoints"] = json.RawMessage("[]")
+	}
+	return json.Marshal(fields)
 }
 
 // Altinn takes the policy as a file in the form field policyFile
@@ -294,8 +466,12 @@ func (c *Client) getResource(ctx context.Context, id string) (*resource, error) 
 		return nil, fmt.Errorf("getting resource %s from Altinn: %s", id, responded(response.StatusCode, answer))
 	}
 
-	var r resource
-	if err := json.NewDecoder(response.Body).Decode(&r); err != nil {
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading resource %s from Altinn: %w", id, err)
+	}
+	r := resource{raw: body}
+	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fmt.Errorf("parsing resource %s from Altinn: %w", id, err)
 	}
 	return &r, nil
@@ -319,9 +495,15 @@ type resource struct {
 	Title                 MultilingualText    `json:"title"`
 	Description           MultilingualText    `json:"description"`
 	RightDescription      MultilingualText    `json:"rightDescription"`
+	Homepage              string              `json:"homepage"`
+	ContactPoints         []ContactPoint      `json:"contactPoints"`
+	Keywords              []Keyword           `json:"keywords"`
 	Status                string              `json:"status"`
+	Delegable             bool                `json:"delegable"`
+	Visible               bool                `json:"visible"`
 	ResourceReferences    []resourceReference `json:"resourceReferences"`
 	HasCompetentAuthority competentAuthority  `json:"hasCompetentAuthority"`
+	raw                   []byte
 }
 
 type resourceReference struct {
@@ -346,18 +528,45 @@ func (r *resource) toMaskinportenSchema(id string) *MaskinportenSchema {
 		Title:                 r.Title,
 		Description:           r.Description,
 		DelegationDescription: r.RightDescription,
+		Homepage:              r.Homepage,
+		ContactPoints:         r.ContactPoints,
+		Keywords:              r.Keywords,
 		Status:                r.Status,
 	}
 }
 
+// What a create sets and an update replaces, apart from the scopes
+type resourceContent struct {
+	Title            MultilingualText `json:"title"`
+	Description      MultilingualText `json:"description"`
+	RightDescription MultilingualText `json:"rightDescription"`
+	Homepage         string           `json:"homepage,omitempty"`
+	ContactPoints    []ContactPoint   `json:"contactPoints"`
+	Keywords         []Keyword        `json:"keywords,omitempty"`
+}
+
+var contentFields = []string{"title", "description", "rightDescription", "homepage", "contactPoints", "keywords"}
+
+func contentFrom(content MaskinportenSchemaContent) resourceContent {
+	// Altinn refuses a PUT without contactPoints, though not a POST, so a resource created without them could not be
+	// changed or withdrawn
+	contactPoints := content.ContactPoints
+	if contactPoints == nil {
+		contactPoints = []ContactPoint{}
+	}
+	return resourceContent{
+		Title:            content.Title,
+		Description:      content.Description,
+		RightDescription: content.DelegationDescription,
+		Homepage:         content.Homepage,
+		ContactPoints:    contactPoints,
+		Keywords:         content.Keywords,
+	}
+}
+
 type newResource struct {
-	Identifier            string                 `json:"identifier"`
-	Title                 MultilingualText       `json:"title"`
-	Description           MultilingualText       `json:"description"`
-	RightDescription      MultilingualText       `json:"rightDescription"`
-	Homepage              string                 `json:"homepage,omitempty"`
-	ContactPoints         []ContactPoint         `json:"contactPoints"`
-	Keywords              []Keyword              `json:"keywords,omitempty"`
+	Identifier string `json:"identifier"`
+	resourceContent
 	ResourceReferences    []newResourceReference `json:"resourceReferences"`
 	Delegable             bool                   `json:"delegable"`
 	Visible               bool                   `json:"visible"`
@@ -377,30 +586,23 @@ type newCompetentAuthority struct {
 	OrgCode      string `json:"orgcode"`
 }
 
-func (c *Client) newResourceFrom(id string, content MaskinportenSchemaContent) newResource {
-	references := make([]newResourceReference, 0, len(content.Scopes))
-	for _, scope := range content.Scopes {
+func scopeReferences(scopes []string) []newResourceReference {
+	references := make([]newResourceReference, 0, len(scopes))
+	for _, scope := range scopes {
 		references = append(references, newResourceReference{
 			ReferenceSource: "Default",
 			Reference:       scope,
 			ReferenceType:   maskinportenScopeType,
 		})
 	}
-	// Altinn refuses a PUT without contactPoints, though not a POST, so a resource created without them could not be
-	// changed or withdrawn
-	contactPoints := content.ContactPoints
-	if contactPoints == nil {
-		contactPoints = []ContactPoint{}
-	}
+	return references
+}
+
+func (c *Client) newResourceFrom(id string, content MaskinportenSchemaContent) newResource {
 	return newResource{
 		Identifier:            id,
-		Title:                 content.Title,
-		Description:           content.Description,
-		RightDescription:      content.DelegationDescription,
-		Homepage:              content.Homepage,
-		ContactPoints:         contactPoints,
-		Keywords:              content.Keywords,
-		ResourceReferences:    references,
+		resourceContent:       contentFrom(content),
+		ResourceReferences:    scopeReferences(content.Scopes),
 		Delegable:             true,
 		Visible:               true,
 		ResourceType:          maskinportenSchemaType,

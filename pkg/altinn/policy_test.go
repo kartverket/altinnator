@@ -6,25 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"time"
 
 	"github.com/kartverket/altinnator/pkg/altinn"
-	"github.com/kartverket/altinnator/pkg/altinn/auth"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
-
-type fakeTokenProvider struct {
-	refused []string
-}
-
-func (f *fakeTokenProvider) Token(context.Context) (auth.Token, error) {
-	return auth.NewToken("test-token", time.Now().Add(time.Hour)), nil
-}
-
-func (f *fakeTokenProvider) Refused(token auth.Token) {
-	f.refused = append(f.refused, token.Reveal())
-}
 
 type policyRequest struct {
 	method        string
@@ -139,6 +125,72 @@ var _ = Describe("Client.SetMaskinportenSchemaPolicy", func() {
 		Expect(err).To(MatchError(ContainSubstring("needs an AccessTokenProvider")))
 		Expect(reads).To(BeZero())
 		Expect(writes).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Client.HasMaskinportenSchemaPolicy", func() {
+	var (
+		policyStatus int
+		policyBody   string
+		requests     []*http.Request
+		client       *altinn.Client
+	)
+
+	BeforeEach(func() {
+		policyStatus = http.StatusOK
+		policyBody = matrikkelBrukernavnPolicy
+		requests = nil
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests = append(requests, r)
+			w.WriteHeader(policyStatus)
+			_, _ = w.Write([]byte(policyBody))
+		}))
+		DeferCleanup(server.Close)
+		client = altinn.NewClient(server.URL, server.Client(), "123456789", "kv", nil)
+	})
+
+	It("reports true when Altinn has the fixed policy for the id, read without a token", func() {
+		hasPolicy, err := client.HasMaskinportenSchemaPolicy(context.Background(), "kv-matrikkel-brukernavn")
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hasPolicy).To(BeTrue())
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Method).To(Equal(http.MethodGet))
+		Expect(requests[0].URL.Path).To(Equal("/resourceregistry/api/v1/resource/kv-matrikkel-brukernavn/policy"))
+		Expect(requests[0].Header.Get("Authorization")).To(BeEmpty())
+	})
+
+	It("reports false when the policy in Altinn has been changed", func() {
+		policyBody = strings.Replace(matrikkelBrukernavnPolicy, "#integer\">3<", "#integer\">2<", 1)
+
+		hasPolicy, err := client.HasMaskinportenSchemaPolicy(context.Background(), "kv-matrikkel-brukernavn")
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hasPolicy).To(BeFalse())
+	})
+
+	It("reports false when Altinn has no policy for the id", func() {
+		policyStatus, policyBody = http.StatusNotFound, "Unable to find requested policy"
+
+		hasPolicy, err := client.HasMaskinportenSchemaPolicy(context.Background(), "kv-matrikkel-brukernavn")
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hasPolicy).To(BeFalse())
+	})
+
+	It("fails with Altinn's answer when Altinn fails", func() {
+		policyStatus, policyBody = http.StatusServiceUnavailable, "Service Unavailable"
+
+		_, err := client.HasMaskinportenSchemaPolicy(context.Background(), "kv-matrikkel-brukernavn")
+
+		Expect(err).To(MatchError(ContainSubstring("responded 503: Service Unavailable")))
+	})
+
+	It("fails without calling Altinn when the id is one of Altinn's routes", func() {
+		_, err := client.HasMaskinportenSchemaPolicy(context.Background(), "search")
+
+		Expect(err).To(HaveOccurred())
+		Expect(requests).To(BeEmpty())
 	})
 })
 

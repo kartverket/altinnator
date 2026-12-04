@@ -1,0 +1,19 @@
+apiVersion: altinnator.kartverket.no/v1alpha1
+kind: MaskinportenSchemaResource
+metadata:
+  name: brukernavn
+spec:
+  # A resource id is unique across Altinn, and the mock keeps every resource until it restarts
+  resourceId: ($namespace)
+  scopes:
+  - kartverk:matrikkel:brukernavn
+  title: {en: Cadastre API, nb: Matrikkel-API, nn: Matrikkel-API}
+  description: {en: The Cadastre, nb: Matrikkelen, nn: Matrikkelen}
+  delegationDescription: {en: Gives access, nb: Gir tilgang, nn: Gir tilgang}
+  homepage: https://kartverket.no/matrikkel
+  contactPoints:
+  - category: Kundesenter
+    email: post@kartverket.no
+  keywords:
+  - word: matrikkel
+    language: nb
