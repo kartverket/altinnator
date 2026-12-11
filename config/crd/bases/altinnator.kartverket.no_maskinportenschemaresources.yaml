@@ -100,6 +100,16 @@ spec:
                 - nb
                 - nn
                 type: object
+              deletionPolicy:
+                default: Retain
+                description: |-
+                  DeletionPolicy says what happens to the resource in Altinn when the MaskinportenSchemaResource is deleted.
+                  Retain leaves it in Altinn as it is, so it can be managed again, for instance from another namespace.
+                  Withdraw withdraws it in Altinn, so it can no longer be delegated and its id can never be used again.
+                enum:
+                - Retain
+                - Withdraw
+                type: string
               description:
                 description: Description says what the resource is.
                 properties:

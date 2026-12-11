@@ -38,3 +38,4 @@ spec:
       language: en
     - word: kartverket
       language: nb
+  deletionPolicy: Retain

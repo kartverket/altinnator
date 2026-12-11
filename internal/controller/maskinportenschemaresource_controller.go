@@ -16,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -27,6 +28,8 @@ const (
 	reasonTaken     = "Taken"
 	reasonWithdrawn = "Withdrawn"
 )
+
+const withdrawFinalizer = "altinnator.kartverket.no/withdraw"
 
 // Altinn's status for a resource that is not visible and cannot be delegated
 const statusWithdrawn = "Withdrawn"
@@ -51,6 +54,7 @@ type registry interface {
 	// HasMaskinportenSchemaPolicy reports whether the policy in Altinn is the one every MaskinportenSchema gets
 	HasMaskinportenSchemaPolicy(ctx context.Context, id string) (bool, error)
 	SetMaskinportenSchemaPolicy(ctx context.Context, id string) error
+	WithdrawMaskinportenSchema(ctx context.Context, id string) error
 }
 
 // MaskinportenSchemaResourceReconciler reconciles a MaskinportenSchemaResource object
@@ -72,7 +76,8 @@ func (r *MaskinportenSchemaResourceReconciler) SetupWithManager(mgr ctrl.Manager
 		Complete(r)
 }
 
-// +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources/finalizers,verbs=update
 // +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources/status,verbs=get;update;patch
 
 // Reconcile makes the resource in Altinn match the MaskinportenSchemaResource, and shows how that went in its Ready
@@ -88,11 +93,18 @@ func (r *MaskinportenSchemaResourceReconciler) Reconcile(ctx context.Context, re
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to get MaskinportenSchemaResource: %w", err)
 	}
+	if !resource.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.withdraw(ctx, resource)
+	}
 	if upToDate(resource) {
 		return ctrl.Result{RequeueAfter: requeueInterval}, nil
 	}
 	if refused(resource) {
 		return ctrl.Result{}, nil
+	}
+
+	if err := r.setFinalizer(ctx, resource); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	syncErr := r.sync(ctx, resource)
@@ -141,6 +153,67 @@ func (r *MaskinportenSchemaResourceReconciler) removeResyncAnnotation(
 	delete(resource.Annotations, resyncAnnotation)
 	if err := r.Patch(ctx, resource, patch); err != nil {
 		return fmt.Errorf("failed to remove the %s annotation: %w", resyncAnnotation, err)
+	}
+	return nil
+}
+
+// setFinalizer makes sure the finalizer is there exactly when deleting the MaskinportenSchemaResource is to withdraw
+// the resource in Altinn, so that it is in place before anything is written to Altinn.
+func (r *MaskinportenSchemaResourceReconciler) setFinalizer(
+	ctx context.Context,
+	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
+) error {
+	if resource.Spec.DeletionPolicy == altinnatorv1alpha1.DeletionPolicyWithdraw {
+		if !controllerutil.AddFinalizer(resource, withdrawFinalizer) {
+			return nil
+		}
+	} else if !controllerutil.RemoveFinalizer(resource, withdrawFinalizer) {
+		return nil
+	}
+	if err := r.Update(ctx, resource); err != nil {
+		return fmt.Errorf("failed to set finalizer: %w", err)
+	}
+	return nil
+}
+
+// withdraw withdraws the resource in Altinn when the deletionPolicy says so, since Altinn does not allow deleting it,
+// and then lets the MaskinportenSchemaResource go. It keeps the finalizer when withdrawing fails, and returns an error
+// only when trying again may help.
+func (r *MaskinportenSchemaResourceReconciler) withdraw(
+	ctx context.Context,
+	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
+) error {
+	if !controllerutil.ContainsFinalizer(resource, withdrawFinalizer) {
+		return nil
+	}
+	// The deletionPolicy may have changed to Retain after the deletion started, for instance while Altinn was down
+	if resource.Spec.DeletionPolicy == altinnatorv1alpha1.DeletionPolicyWithdraw {
+		err := r.Registry.WithdrawMaskinportenSchema(ctx, resource.Spec.ResourceID)
+		// There is nothing of ours to withdraw, and keeping the finalizer would stop the MaskinportenSchemaResource
+		// from ever being deleted
+		if errors.Is(err, altinn.ErrNotFound) || errors.Is(err, altinn.ErrTaken) {
+			err = nil
+		}
+		if err != nil {
+			err = fmt.Errorf("failed to withdraw resource %s in Altinn: %w", resource.Spec.ResourceID, err)
+			meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+				Type:               readyCondition,
+				Status:             metav1.ConditionFalse,
+				Reason:             "WithdrawFailed",
+				Message:            err.Error(),
+				ObservedGeneration: resource.Generation,
+			})
+			updateErr := r.Status().Update(ctx, resource)
+			// Altinn rejects the same withdrawal every time. A new spec, such as deletionPolicy Retain, tries again.
+			if errors.Is(err, altinn.ErrRejected) {
+				return updateErr
+			}
+			return errors.Join(err, updateErr)
+		}
+	}
+	controllerutil.RemoveFinalizer(resource, withdrawFinalizer)
+	if err := r.Update(ctx, resource); err != nil {
+		return fmt.Errorf("failed to remove finalizer: %w", err)
 	}
 	return nil
 }

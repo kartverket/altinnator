@@ -41,6 +41,7 @@ func validSpec() map[string]any {
 		"keywords": []any{
 			map[string]any{"word": "test", "language": "en"},
 		},
+		"deletionPolicy": "Withdraw",
 	}
 }
 
@@ -77,6 +78,24 @@ var _ = Describe("MaskinportenSchemaResource CRD", func() {
 		stored.SetGroupVersionKind(resource.GroupVersionKind())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resource), stored)).To(Succeed())
 		Expect(stored.Object["spec"]).To(Equal(validSpec()))
+	})
+
+	It("retains the resource in Altinn on deletion when no deletionPolicy is given", func() {
+		spec := validSpec()
+		delete(spec, "deletionPolicy")
+		resource := newResource(spec)
+		Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+
+		stored := &unstructured.Unstructured{}
+		stored.SetGroupVersionKind(resource.GroupVersionKind())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resource), stored)).To(Succeed())
+		Expect(stored.Object["spec"]).To(HaveKeyWithValue("deletionPolicy", "Retain"))
+	})
+
+	It("refuses a deletionPolicy other than Retain or Withdraw", func() {
+		spec := validSpec()
+		spec["deletionPolicy"] = "Delete"
+		expectInvalid(k8sClient.Create(ctx, newResource(spec)), `spec.deletionPolicy: Unsupported value: "Delete"`)
 	})
 
 	DescribeTable("refuses a resource Altinn would refuse",

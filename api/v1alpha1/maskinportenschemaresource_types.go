@@ -52,7 +52,25 @@ type MaskinportenSchemaResourceSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	Keywords []Keyword `json:"keywords,omitempty"`
+
+	// DeletionPolicy says what happens to the resource in Altinn when the MaskinportenSchemaResource is deleted.
+	// Retain leaves it in Altinn as it is, so it can be managed again, for instance from another namespace.
+	// Withdraw withdraws it in Altinn, so it can no longer be delegated and its id can never be used again.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:default=Retain
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
+
+// DeletionPolicy says what happens to the resource in Altinn when its custom resource is deleted.
+//
+// +kubebuilder:validation:Enum=Retain;Withdraw
+type DeletionPolicy string
+
+const (
+	DeletionPolicyRetain   DeletionPolicy = "Retain"
+	DeletionPolicyWithdraw DeletionPolicy = "Withdraw"
+)
 
 // MultilingualText is a text in the three languages Altinn requires.
 // Altinn counts a text that is only whitespace as missing.
