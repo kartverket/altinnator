@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	altinnatorv1alpha1 "github.com/kartverket/altinnator/api/v1alpha1"
 	"github.com/kartverket/altinnator/pkg/altinn"
 	"github.com/kartverket/altinnator/pkg/log"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -20,7 +23,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
-const readyCondition = "Ready"
+const (
+	readyCondition = "Ready"
+	driftCondition = "DriftCorrected"
+)
 
 // Ready reasons for a resource Altinn will never take as it is
 const (
@@ -37,7 +43,7 @@ const withdrawFinalizer = "altinnator.kartverket.no/withdraw"
 // Altinn's status for a resource that is not visible and cannot be delegated
 const statusWithdrawn = "Withdrawn"
 
-var errWithdrawn = errors.New("withdrawn in Altinn, so it cannot be delegated")
+var errWithdrawn = errors.New("withdrawn in Altinn, so can not be changed")
 
 // Changes made directly in Altinn cause no event in the cluster. Each resource is looked at again
 // every requeueInterval, and Altinn is read again once the last sync is older than staleSyncThreshold.
@@ -64,10 +70,14 @@ type registry interface {
 type MaskinportenSchemaResourceReconciler struct {
 	client.Client
 	Registry registry
+	Recorder events.EventRecorder
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *MaskinportenSchemaResourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("altinnator")
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(
 			&altinnatorv1alpha1.MaskinportenSchemaResource{},
@@ -82,6 +92,7 @@ func (r *MaskinportenSchemaResourceReconciler) SetupWithManager(mgr ctrl.Manager
 // +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources/finalizers,verbs=update
 // +kubebuilder:rbac:groups=altinnator.kartverket.no,resources=maskinportenschemaresources/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile makes the resource in Altinn match the MaskinportenSchemaResource, and shows how that went in its Ready
 // condition.
@@ -110,8 +121,10 @@ func (r *MaskinportenSchemaResourceReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, err
 	}
 
-	syncErr := r.sync(ctx, resource)
-	if err := r.report(ctx, resource, syncErr); err != nil {
+	syncedBefore := syncedBefore(resource)
+	overwritten, syncErr := r.sync(ctx, resource)
+	driftChanged := r.noteDrift(resource, overwritten, syncedBefore, syncErr)
+	if err := r.report(ctx, resource, syncErr, driftChanged); err != nil {
 		return ctrl.Result{}, err
 	}
 	// Left in place, the annotation could not be set again to have the resource looked at again
@@ -127,11 +140,15 @@ func (r *MaskinportenSchemaResourceReconciler) Reconcile(ctx context.Context, re
 
 // upToDate says whether the resource in Altinn matched the spec recently enough that Altinn need not be read again
 func upToDate(resource *altinnatorv1alpha1.MaskinportenSchemaResource) bool {
-	ready := meta.FindStatusCondition(resource.Status.Conditions, readyCondition)
 	lastSync := resource.Status.SynchronizationTime
 	_, resync := resource.Annotations[resyncAnnotation]
-	return ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == resource.Generation &&
-		lastSync != nil && time.Since(lastSync.Time) < staleSyncThreshold && !resync
+	return inSync(resource) && lastSync != nil && time.Since(lastSync.Time) < staleSyncThreshold && !resync
+}
+
+// inSync says whether the resource in Altinn matched the current spec at the last sync
+func inSync(resource *altinnatorv1alpha1.MaskinportenSchemaResource) bool {
+	ready := meta.FindStatusCondition(resource.Status.Conditions, readyCondition)
+	return ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == resource.Generation
 }
 
 // refused says whether Altinn will never take the resource as it is, and neither a new spec nor the resync annotation
@@ -141,6 +158,13 @@ func refused(resource *altinnatorv1alpha1.MaskinportenSchemaResource) bool {
 	_, resync := resource.Annotations[resyncAnnotation]
 	return ready != nil && ready.ObservedGeneration == resource.Generation && !resync &&
 		slices.Contains([]string{reasonRejected, reasonTaken, reasonWithdrawn}, ready.Reason)
+}
+
+// syncedBefore says whether Altinn has matched the current spec, so that a difference now was made in Altinn.
+// DriftCorrected is only set by a sync that wrote the spec to Altinn, and it shows that even when the last sync failed.
+func syncedBefore(resource *altinnatorv1alpha1.MaskinportenSchemaResource) bool {
+	drift := meta.FindStatusCondition(resource.Status.Conditions, driftCondition)
+	return inSync(resource) || drift != nil && drift.ObservedGeneration == resource.Generation
 }
 
 func (r *MaskinportenSchemaResourceReconciler) removeResyncAnnotation(
@@ -236,30 +260,76 @@ func withdrawalRejected(resource *altinnatorv1alpha1.MaskinportenSchemaResource)
 	return ready != nil && ready.ObservedGeneration == resource.Generation && ready.Reason == reasonWithdrawRejected
 }
 
+// sync makes the resource in Altinn match the spec, and returns the fields it overwrote in a resource that was already
+// in Altinn, also when a later step fails
 func (r *MaskinportenSchemaResourceReconciler) sync(
 	ctx context.Context,
 	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
-) error {
+) ([]string, error) {
 	id := resource.Spec.ResourceID
 	want := contentFrom(resource.Spec)
 	have, err := r.Registry.GetMaskinportenSchema(ctx, id)
+	created := errors.Is(err, altinn.ErrNotFound)
+	var overwritten []string
 	switch {
 	case err == nil && have.Status == statusWithdrawn:
-		return fmt.Errorf("resource %s: %w", id, errWithdrawn)
-	case errors.Is(err, altinn.ErrNotFound):
+		return nil, fmt.Errorf("resource %s: %w", id, errWithdrawn)
+	case created:
 		err = r.Registry.CreateMaskinportenSchema(ctx, id, want)
-	case err == nil && differs(want, have):
-		err = r.Registry.UpdateMaskinportenSchema(ctx, id, want)
+	case err == nil:
+		if changed := changedFields(want, have); len(changed) > 0 {
+			if err = r.Registry.UpdateMaskinportenSchema(ctx, id, want); err == nil {
+				overwritten = changed
+			}
+		}
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Altinn logs every policy written as a change, so it is only written when it differs
 	hasPolicy, err := r.Registry.HasMaskinportenSchemaPolicy(ctx, id)
 	if err != nil || hasPolicy {
-		return err
+		return overwritten, err
 	}
-	return r.Registry.SetMaskinportenSchemaPolicy(ctx, id)
+	if err := r.Registry.SetMaskinportenSchemaPolicy(ctx, id); err != nil {
+		return overwritten, err
+	}
+	// A new resource gets its policy as part of being created
+	if !created {
+		overwritten = append(overwritten, "policy")
+	}
+	return overwritten, nil
+}
+
+// noteDrift shows changes made in Altinn that the sync overwrote, and returns whether the status changed. A difference
+// found before the spec was synced comes from the spec changing, not from Altinn.
+func (r *MaskinportenSchemaResourceReconciler) noteDrift(
+	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
+	overwritten []string,
+	syncedBefore bool,
+	syncErr error,
+) bool {
+	drift := metav1.Condition{Type: driftCondition, ObservedGeneration: resource.Generation}
+	switch {
+	case syncedBefore && len(overwritten) > 0:
+		drift.Status, drift.Reason = metav1.ConditionTrue, "ChangedInAltinn"
+		drift.Message = "Overwrote changes made in Altinn to: " + strings.Join(overwritten, ", ")
+		r.Recorder.Eventf(resource, nil, corev1.EventTypeWarning, drift.Reason, "Overwrite", "%s", drift.Message)
+	case syncErr != nil || driftShownForThisSpec(resource):
+		return false
+	default:
+		drift.Status, drift.Reason = metav1.ConditionFalse, "MatchesSpec"
+		drift.Message = "Found no changes made in Altinn at the last sync"
+	}
+	return meta.SetStatusCondition(&resource.Status.Conditions, drift)
+}
+
+// driftShownForThisSpec says whether drift found for the current spec is still to be shown. A sync that follows a
+// failed one cannot tell whether Altinn was changed, so it leaves the drift the failed one found.
+func driftShownForThisSpec(resource *altinnatorv1alpha1.MaskinportenSchemaResource) bool {
+	drift := meta.FindStatusCondition(resource.Status.Conditions, driftCondition)
+	return !inSync(resource) && drift != nil && drift.Status == metav1.ConditionTrue &&
+		drift.ObservedGeneration == resource.Generation
 }
 
 // report returns err only when trying again may help
@@ -267,6 +337,7 @@ func (r *MaskinportenSchemaResourceReconciler) report(
 	ctx context.Context,
 	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
 	err error,
+	statusChanged bool,
 ) error {
 	ready := metav1.Condition{
 		Type:               readyCondition,
@@ -293,7 +364,7 @@ func (r *MaskinportenSchemaResourceReconciler) report(
 		now := metav1.Now()
 		resource.Status.SynchronizationTime = &now
 	}
-	if !meta.SetStatusCondition(&resource.Status.Conditions, ready) && !synced {
+	if !meta.SetStatusCondition(&resource.Status.Conditions, ready) && !synced && !statusChanged {
 		return err
 	}
 	return errors.Join(err, r.Status().Update(ctx, resource))
@@ -321,13 +392,25 @@ func contentFrom(spec altinnatorv1alpha1.MaskinportenSchemaResourceSpec) altinn.
 	return content
 }
 
-// slices.Equal counts a missing list and an empty one as the same, so an empty list from Altinn is no change
-func differs(want altinn.MaskinportenSchemaContent, have *altinn.MaskinportenSchema) bool {
-	return !slices.Equal(want.Scopes, have.Scopes) ||
-		want.Title != have.Title ||
-		want.Description != have.Description ||
-		want.DelegationDescription != have.DelegationDescription ||
-		want.Homepage != have.Homepage ||
-		!slices.Equal(want.ContactPoints, have.ContactPoints) ||
-		!slices.Equal(want.Keywords, have.Keywords)
+// changedFields names, as in the spec, the fields that differ in Altinn. slices.Equal counts a missing list and an
+// empty one as the same, so an empty list from Altinn is no change.
+func changedFields(want altinn.MaskinportenSchemaContent, have *altinn.MaskinportenSchema) []string {
+	var changed []string
+	for _, field := range []struct {
+		name    string
+		differs bool
+	}{
+		{"scopes", !slices.Equal(want.Scopes, have.Scopes)},
+		{"title", want.Title != have.Title},
+		{"description", want.Description != have.Description},
+		{"delegationDescription", want.DelegationDescription != have.DelegationDescription},
+		{"homepage", want.Homepage != have.Homepage},
+		{"contactPoints", !slices.Equal(want.ContactPoints, have.ContactPoints)},
+		{"keywords", !slices.Equal(want.Keywords, have.Keywords)},
+	} {
+		if field.differs {
+			changed = append(changed, field.name)
+		}
+	}
+	return changed
 }

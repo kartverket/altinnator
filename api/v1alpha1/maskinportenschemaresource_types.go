@@ -152,7 +152,8 @@ type PhoneNumber string
 
 // MaskinportenSchemaResourceStatus defines the observed state of MaskinportenSchemaResource.
 type MaskinportenSchemaResourceStatus struct {
-	// Conditions say whether the resource in Altinn matches the spec, and why not when it doesn't.
+	// Conditions say whether the resource in Altinn matches the spec, and why not when it doesn't (Ready), and
+	// whether Altinnator overwrote changes made directly in Altinn at the last sync (DriftCorrected).
 	//
 	// +listType=map
 	// +listMapKey=type
@@ -170,6 +171,8 @@ type MaskinportenSchemaResourceStatus struct {
 // +kubebuilder:printcolumn:name="Resource ID",type=string,JSONPath=`.spec.resourceId`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Drift",type=string,JSONPath=`.status.conditions[?(@.type=="DriftCorrected")].status`
+// +kubebuilder:printcolumn:name="Synced",type=date,JSONPath=`.status.synchronizationTime`
 
 // MaskinportenSchemaResource is a resource of type MaskinportenSchema in Altinn's Resource Registry.
 type MaskinportenSchemaResource struct {

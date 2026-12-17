@@ -17,10 +17,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 type write struct {
@@ -29,12 +32,14 @@ type write struct {
 }
 
 type fakeRegistry struct {
-	inAltinn    *altinn.MaskinportenSchema
-	getErr      error
-	createErr   error
-	updateErr   error
-	policyErr   error
-	withdrawErr error
+	inAltinn *altinn.MaskinportenSchema
+	getErr   error
+	// Error from checking the policy in Altinn
+	policyCheckErr error
+	createErr      error
+	updateErr      error
+	policyErr      error
+	withdrawErr    error
 	// Whether Altinn has the policy every MaskinportenSchema gets
 	hasPolicy bool
 	reads     int
@@ -70,7 +75,7 @@ func (f *fakeRegistry) UpdateMaskinportenSchema(
 }
 
 func (f *fakeRegistry) HasMaskinportenSchemaPolicy(_ context.Context, _ string) (bool, error) {
-	return f.hasPolicy, nil
+	return f.hasPolicy, f.policyCheckErr
 }
 
 func (f *fakeRegistry) SetMaskinportenSchemaPolicy(_ context.Context, id string) error {
@@ -89,6 +94,7 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 	var (
 		resource     *altinnatorv1alpha1.MaskinportenSchemaResource
 		registry     *fakeRegistry
+		recorder     *events.FakeRecorder
 		interceptors interceptor.Funcs
 		kubeClient   client.Client
 	)
@@ -108,6 +114,7 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 			},
 		}
 		registry = &fakeRegistry{}
+		recorder = events.NewFakeRecorder(10)
 		interceptors = interceptor.Funcs{}
 		kubeClient = nil
 	})
@@ -149,7 +156,9 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 				WithInterceptorFuncs(interceptors).
 				Build()
 		}
-		reconciler := &controller.MaskinportenSchemaResourceReconciler{Client: kubeClient, Registry: registry}
+		reconciler := &controller.MaskinportenSchemaResourceReconciler{
+			Client: kubeClient, Registry: registry, Recorder: recorder,
+		}
 		return reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
 	}
 
@@ -182,6 +191,31 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 
 	readyCondition := func() *metav1.Condition {
 		return meta.FindStatusCondition(saved().Status.Conditions, "Ready")
+	}
+
+	driftCondition := func() *metav1.Condition {
+		return meta.FindStatusCondition(saved().Status.Conditions, "DriftCorrected")
+	}
+
+	markFailed := func(message string) {
+		resource.Status.Conditions[0].Status = metav1.ConditionFalse
+		resource.Status.Conditions[0].Reason = "Failed"
+		resource.Status.Conditions[0].Message = message
+	}
+
+	markNoDrift := func() {
+		resource.Status.Conditions = append(resource.Status.Conditions, metav1.Condition{
+			Type: "DriftCorrected", Status: metav1.ConditionFalse, Reason: "MatchesSpec",
+			Message: "Found no changes made in Altinn at the last sync", ObservedGeneration: 1,
+			LastTransitionTime: metav1.Now(),
+		})
+	}
+
+	markDriftCorrected := func() {
+		resource.Status.Conditions = append(resource.Status.Conditions, metav1.Condition{
+			Type: "DriftCorrected", Status: metav1.ConditionTrue, Reason: "ChangedInAltinn",
+			Message: "Overwrote changes made in Altinn to: title", ObservedGeneration: 1, LastTransitionTime: metav1.Now(),
+		})
 	}
 
 	It("adds the finalizer before it changes anything in Altinn when deletion is to withdraw the resource", func() {
@@ -544,6 +578,159 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 		Expect(registry.updated[0].content.Title.Nb).To(Equal("Eksempel-API"))
 	})
 
+	DescribeTable("shows a change made in Altinn that it overwrote",
+		func(change func(), fields string) {
+			markReady()
+			registry.inAltinn = sameAsSpec()
+			registry.hasPolicy = true
+			change()
+
+			_, err := reconcile()
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(Equal("Warning ChangedInAltinn Overwrote changes made in Altinn to: " + fields)))
+			Expect(driftCondition()).To(PointTo(MatchFields(IgnoreExtras, Fields{
+				"Status":             Equal(metav1.ConditionTrue),
+				"Reason":             Equal("ChangedInAltinn"),
+				"Message":            Equal("Overwrote changes made in Altinn to: " + fields),
+				"ObservedGeneration": Equal(int64(1)),
+			})))
+			Expect(readyCondition()).To(PointTo(MatchFields(IgnoreExtras, Fields{
+				"Status": Equal(metav1.ConditionTrue), "Reason": Equal("Synced"),
+			})))
+		},
+		Entry("in the title", func() { registry.inAltinn.Title.Nb = "Endret i Altinn" }, "title"),
+		Entry("in the policy", func() { registry.hasPolicy = false }, "policy"),
+		Entry("in several fields and the policy", func() {
+			registry.inAltinn.Keywords = nil
+			registry.inAltinn.Scopes = nil
+			registry.hasPolicy = false
+		}, "scopes, keywords, policy"),
+	)
+
+	It("does not count a changed spec as drift", func() {
+		markReady()
+		resource.Generation = 2
+		registry.inAltinn = sameAsSpec()
+		registry.inAltinn.Title.Nb = "Endret i Altinn"
+		registry.hasPolicy = true
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.Events).NotTo(Receive())
+		Expect(driftCondition()).To(PointTo(MatchFields(IgnoreExtras, Fields{
+			"Status": Equal(metav1.ConditionFalse), "Reason": Equal("MatchesSpec"),
+		})))
+	})
+
+	It("does not count creating the resource again as drift", func() {
+		markReady()
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(registry.created).To(HaveLen(1))
+		Expect(recorder.Events).NotTo(Receive())
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("does not count the first sync as drift", func() {
+		registry.inAltinn = sameAsSpec()
+		registry.inAltinn.Title.Nb = "Eksisterende tekst i Altinn"
+		registry.hasPolicy = true
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.Events).NotTo(Receive())
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("shows that Altinn matches the spec again", func() {
+		markReady()
+		markDriftCorrected()
+		registry.inAltinn = sameAsSpec()
+		registry.hasPolicy = true
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.Events).NotTo(Receive())
+		Expect(driftCondition()).To(PointTo(MatchFields(IgnoreExtras, Fields{
+			"Status": Equal(metav1.ConditionFalse), "Reason": Equal("MatchesSpec"),
+		})))
+	})
+
+	It("shows drift it overwrote even when a later step fails", func() {
+		markReady()
+		registry.inAltinn = sameAsSpec()
+		registry.inAltinn.Title.Nb = "Endret i Altinn"
+		registry.policyCheckErr = errors.New("reading policy of acme-example-api from Altinn: responded 503")
+
+		_, err := reconcile()
+
+		Expect(err).To(HaveOccurred())
+		Expect(recorder.Events).To(Receive(Equal("Warning ChangedInAltinn Overwrote changes made in Altinn to: title")))
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionTrue))
+		Expect(readyCondition().Reason).To(Equal("Failed"))
+	})
+
+	It("keeps showing the drift when trying again after a later step failed", func() {
+		markReady()
+		markFailed("reading policy of kv-matrikkel-brukernavn from Altinn: responded 503")
+		markDriftCorrected()
+		registry.inAltinn = sameAsSpec()
+		registry.hasPolicy = true
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("shows drift found when trying again after a check that failed", func() {
+		markReady()
+		markFailed("reading resource kv-matrikkel-brukernavn from Altinn: responded 503")
+		markNoDrift()
+		registry.inAltinn = sameAsSpec()
+		registry.inAltinn.Title.Nb = "Endret i Altinn"
+		registry.hasPolicy = true
+
+		_, err := reconcile()
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recorder.Events).To(Receive(Equal("Warning ChangedInAltinn Overwrote changes made in Altinn to: title")))
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("saves drift found by a retry that fails again the same way", func() {
+		policyCheckErr := errors.New("reading policy of kv-matrikkel-brukernavn from Altinn: responded 503")
+		markReady()
+		markFailed(policyCheckErr.Error())
+		markNoDrift()
+		registry.inAltinn = sameAsSpec()
+		registry.inAltinn.Title.Nb = "Endret i Altinn"
+		registry.policyCheckErr = policyCheckErr
+
+		_, err := reconcile()
+
+		Expect(err).To(HaveOccurred())
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("leaves DriftCorrected as it was when the sync fails before writing", func() {
+		markReady()
+		markDriftCorrected()
+		registry.getErr = errors.New("reading resource acme-example-api from Altinn: responded 503")
+
+		_, err := reconcile()
+
+		Expect(err).To(HaveOccurred())
+		Expect(recorder.Events).NotTo(Receive())
+		Expect(driftCondition().Status).To(Equal(metav1.ConditionTrue))
+	})
+
 	It("sets the policy again when it was changed in Altinn after the resource was ready", func() {
 		markReady()
 		registry.inAltinn = sameAsSpec()
@@ -684,6 +871,23 @@ var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
 		Expect(registry.updated).To(BeEmpty())
 		Expect(registry.policies).To(Equal([]string{"acme-example-api", "acme-example-api"}))
 		Expect(readyCondition().Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	It("gets an event recorder from the manager when it has none", func() {
+		scheme := runtime.NewScheme()
+		Expect(altinnatorv1alpha1.AddToScheme(scheme)).To(Succeed())
+		skipNameValidation := true
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:     scheme,
+			Metrics:    metricsserver.Options{BindAddress: "0"},
+			Controller: config.Controller{SkipNameValidation: &skipNameValidation},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		reconciler := &controller.MaskinportenSchemaResourceReconciler{Client: mgr.GetClient(), Registry: registry}
+
+		Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
+
+		Expect(reconciler.Recorder).NotTo(BeNil())
 	})
 
 	It("does nothing when the MaskinportenSchemaResource is gone", func() {

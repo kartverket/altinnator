@@ -24,6 +24,12 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].reason
       name: Reason
       type: string
+    - jsonPath: .status.conditions[?(@.type=="DriftCorrected")].status
+      name: Drift
+      type: string
+    - jsonPath: .status.synchronizationTime
+      name: Synced
+      type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -203,8 +209,9 @@ spec:
               of MaskinportenSchemaResource.
             properties:
               conditions:
-                description: Conditions say whether the resource in Altinn matches
-                  the spec, and why not when it doesn't.
+                description: |-
+                  Conditions say whether the resource in Altinn matches the spec, and why not when it doesn't (Ready), and
+                  whether Altinnator overwrote changes made directly in Altinn at the last sync (DriftCorrected).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
