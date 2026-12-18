@@ -43,7 +43,7 @@ type ResourceRegistry interface {
 	GetMaskinportenSchema(ctx context.Context, id string) (*MaskinportenSchema, error)
 	CreateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error
 	UpdateMaskinportenSchema(ctx context.Context, id string, content MaskinportenSchemaContent) error
-	WithdrawMaskinportenSchema(ctx context.Context, id string) error
+	WithdrawMaskinportenSchema(ctx context.Context, id string) (bool, error)
 
 	HasMaskinportenSchemaPolicy(ctx context.Context, id string) (bool, error)
 	SetMaskinportenSchemaPolicy(ctx context.Context, id string) error
@@ -312,35 +312,35 @@ func withScopes(oldReferences json.RawMessage, scopes []string) (json.RawMessage
 	return json.Marshal(references)
 }
 
-// WithdrawMaskinportenSchema withdraws the MaskinportenSchema, so it is neither visible nor delegable. It writes
-// nothing when the resource is already withdrawn. Like GetMaskinportenSchema, it fails with ErrNotFound or ErrTaken
-// when the organisation has no MaskinportenSchema with this id. It fails with ErrRejected when Altinn will not take the
-// change.
-func (c *Client) WithdrawMaskinportenSchema(ctx context.Context, id string) error {
+// WithdrawMaskinportenSchema withdraws the MaskinportenSchema, so it is neither visible nor delegable, and says
+// whether it wrote to Altinn. It writes nothing when the resource is already withdrawn. Like GetMaskinportenSchema,
+// it fails with ErrNotFound or ErrTaken when the organisation has no MaskinportenSchema with this id. It fails with
+// ErrRejected when Altinn will not take the change.
+func (c *Client) WithdrawMaskinportenSchema(ctx context.Context, id string) (bool, error) {
 	if c.tokenProvider == nil {
-		return errors.New("withdrawing a resource needs an AccessTokenProvider")
+		return false, errors.New("withdrawing a resource needs an AccessTokenProvider")
 	}
 	r, err := c.getOwnedMaskinportenSchema(ctx, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Altinn makes a new version even when nothing changes
 	if r.Status == statusWithdrawn && !r.Delegable && !r.Visible {
-		return nil
+		return false, nil
 	}
 
 	body, err := withdrawn(r.raw)
 	if err != nil {
-		return fmt.Errorf("building withdrawn resource %s: %w", id, err)
+		return false, fmt.Errorf("building withdrawn resource %s: %w", id, err)
 	}
 	resourceURL, err := url.JoinPath(c.baseURL, resourcePath, id)
 	if err != nil {
-		return fmt.Errorf("building the URL of resource %s: %w", id, err)
+		return false, fmt.Errorf("building the URL of resource %s: %w", id, err)
 	}
 	if _, err := c.write(ctx, http.MethodPut, resourceURL, "application/json", body, http.StatusOK); err != nil {
-		return fmt.Errorf("withdrawing resource %s in Altinn: %w", id, err)
+		return false, fmt.Errorf("withdrawing resource %s in Altinn: %w", id, err)
 	}
-	return nil
+	return true, nil
 }
 
 func withdrawn(raw []byte) ([]byte, error) {

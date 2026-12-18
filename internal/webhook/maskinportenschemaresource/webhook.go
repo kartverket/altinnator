@@ -32,14 +32,17 @@ func (v *Validator) ValidateCreate(
 	ctx context.Context,
 	resource *altinnatorv1alpha1.MaskinportenSchemaResource,
 ) (admission.Warnings, error) {
+	logger := log.GetLogger(ctx)
 	var resources altinnatorv1alpha1.MaskinportenSchemaResourceList
 	if err := v.reader.List(ctx, &resources); err != nil {
-		logger := log.GetLogger(ctx)
 		logger.Error(err, "failed to list MaskinportenSchemaResources")
 		return nil, errors.New("could not check whether the resourceId is already used, try again")
 	}
 	for _, other := range resources.Items {
 		if other.Spec.ResourceID == resource.Spec.ResourceID {
+			logger.Info("Refused a MaskinportenSchemaResource whose resourceId is already used",
+				"generateName", resource.GenerateName, "resourceId", resource.Spec.ResourceID,
+				"usedByNamespace", other.Namespace, "usedByName", other.Name)
 			return nil, fmt.Errorf("resourceId %s is already used", resource.Spec.ResourceID)
 		}
 	}

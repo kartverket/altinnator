@@ -78,9 +78,9 @@ func (f *fakeRegistry) SetMaskinportenSchemaPolicy(_ context.Context, id string)
 	return f.policyErr
 }
 
-func (f *fakeRegistry) WithdrawMaskinportenSchema(_ context.Context, id string) error {
+func (f *fakeRegistry) WithdrawMaskinportenSchema(_ context.Context, id string) (bool, error) {
 	f.withdrawn = append(f.withdrawn, id)
-	return f.withdrawErr
+	return f.withdrawErr == nil, f.withdrawErr
 }
 
 var _ = Describe("MaskinportenSchemaResourceReconciler", func() {
