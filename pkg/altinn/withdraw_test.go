@@ -31,9 +31,10 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 	})
 
 	It("puts the resource back withdrawn, with the rest as Altinn gave it", func() {
-		err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		wrote, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).NotTo(HaveOccurred())
+		Expect(wrote).To(BeTrue())
 		Expect(fake.writes).To(HaveLen(1))
 		Expect(fake.writes[0].method).To(Equal(http.MethodPut))
 		Expect(fake.writes[0].path).To(Equal("/resourceregistry/api/v1/resource/acme-example-api"))
@@ -66,7 +67,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 	It("fails with ErrNotFound without writing when Altinn has no resource with the id", func() {
 		fake.resourceStatus = http.StatusNotFound
 
-		err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		_, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).To(MatchError(altinn.ErrNotFound))
 		Expect(fake.writes).To(BeEmpty())
@@ -79,9 +80,10 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 			`"visible": true`, `"visible": false`,
 		).Replace(fake.resourceBody)
 
-		err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		wrote, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).NotTo(HaveOccurred())
+		Expect(wrote).To(BeFalse())
 		Expect(fake.writes).To(BeEmpty())
 	})
 
@@ -97,7 +99,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 			Expect(err).NotTo(HaveOccurred())
 			fake.resourceBody = string(body)
 
-			err = client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+			_, err = client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(fake.writes).To(HaveLen(1))
@@ -114,7 +116,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 	It("withdraws a resource that is withdrawn but still visible", func() {
 		fake.resourceBody = strings.Replace(fake.resourceBody, `"status": "Completed"`, `"status": "Withdrawn"`, 1)
 
-		err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		_, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fake.writes).To(HaveLen(1))
@@ -124,7 +126,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 		func(from, to string) {
 			fake.resourceBody = strings.Replace(fake.resourceBody, from, to, 1)
 
-			err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+			_, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 			Expect(err).To(MatchError(altinn.ErrTaken))
 			Expect(fake.writes).To(BeEmpty())
@@ -136,7 +138,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 	It("fails when Altinn responds to the write with an error", func() {
 		fake.writeStatus = http.StatusInternalServerError
 
-		err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		_, err := client.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).To(MatchError(ContainSubstring("responded 500")))
 	})
@@ -144,7 +146,7 @@ var _ = Describe("Client.WithdrawMaskinportenSchema", func() {
 	It("fails without calling Altinn when the client has no token provider", func() {
 		readOnly := altinn.NewClient(fake.server.URL, fake.server.Client(), "123456789", "acme", nil)
 
-		err := readOnly.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
+		_, err := readOnly.WithdrawMaskinportenSchema(context.Background(), "acme-example-api")
 
 		Expect(err).To(MatchError(ContainSubstring("needs an AccessTokenProvider")))
 		Expect(fake.reads).To(BeZero())
