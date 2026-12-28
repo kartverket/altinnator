@@ -22,7 +22,7 @@ jobs:
             ~/.cache/go-build
           key: go-${{ github.workflow }}-${{ hashFiles('go.sum') }}
           restore-keys: go-${{ github.workflow }}-
-      - uses: jdx/mise-action@v5.6.2
+      - uses: jdx/mise-action@v5.7.0
       - run: |
           mise run deploy
           mise run chainsaw:test-all
